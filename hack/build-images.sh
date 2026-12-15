@@ -48,6 +48,8 @@ fi
 
 # DOCKER_BUILDX_CMD is an env variable set in CI (valued as "/buildx-entrypoint")
 # If it's set, use it; otherwise use "$BUILDER buildx"
+# ===== BEGIN M2 =====
+# Use the parent directory as context for the local NetworkTopology API.
 ${IMAGE_BUILD_CMD} build \
   --platform=${PLATFORMS} \
   -f ${SCHEDULER_DIR}/Dockerfile \
@@ -55,7 +57,7 @@ ${IMAGE_BUILD_CMD} build \
   --build-arg GO_BASE_IMAGE=${GO_BASE_IMAGE} \
   --build-arg DISTROLESS_BASE_IMAGE=${DISTROLESS_BASE_IMAGE} \
   --build-arg CGO_ENABLED=0 \
-  ${EXTRA_ARGS:-}  ${TAG_FLAG:-} ${REGISTRY}/${IMAGE} .
+  ${EXTRA_ARGS:-}  ${TAG_FLAG:-} ${REGISTRY}/${IMAGE} ..
 
 ${IMAGE_BUILD_CMD} build \
   --platform=${PLATFORMS} \
@@ -64,7 +66,8 @@ ${IMAGE_BUILD_CMD} build \
   --build-arg GO_BASE_IMAGE=${GO_BASE_IMAGE} \
   --build-arg DISTROLESS_BASE_IMAGE=${DISTROLESS_BASE_IMAGE} \
   --build-arg CGO_ENABLED=0 \
-  ${EXTRA_ARGS:-} ${TAG_FLAG:-} ${REGISTRY}/${CONTROLLER_IMAGE} .
+  ${EXTRA_ARGS:-} ${TAG_FLAG:-} ${REGISTRY}/${CONTROLLER_IMAGE} ..
+# ===== END M2 =====
 
 if [[ ! -z $BLD_INSTANCE ]]; then
   ${DOCKER_BUILDX_CMD:-${BUILDER} buildx} rm $BLD_INSTANCE

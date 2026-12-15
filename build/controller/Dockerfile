@@ -16,7 +16,11 @@ ARG DISTROLESS_BASE_IMAGE=gcr.io/distroless/static:nonroot
 FROM --platform=${BUILDPLATFORM} $GO_BASE_IMAGE AS builder
 
 WORKDIR /workspace
-COPY . .
+# ===== BEGIN M2 =====
+# Build from the common parent to include the sibling API from go.mod.
+COPY networktopology-api /networktopology-api
+COPY scheduler-plugins .
+# ===== END M2 =====
 ARG TARGETARCH
 RUN make build-controller GO_BUILD_ENV='CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH}'
 

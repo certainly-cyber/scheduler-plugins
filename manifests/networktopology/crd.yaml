@@ -215,6 +215,28 @@ spec:
           status:
             description: NetworkTopologyStatus defines the observed use.
             properties:
+              # ===== BEGIN M2 =====
+              # One entry per source node. The mean can be zero. Omit nodes with no measured peers.
+              nodeAverageLatency:
+                description: Mean outgoing Netperf P90 latency by source node name. Nodes without valid measurements are omitted.
+                type: object
+                additionalProperties:
+                  type: object
+                  required:
+                    - averageMicroseconds
+                    - measuredPeers
+                  properties:
+                    averageMicroseconds:
+                      description: Arithmetic mean of valid directed samples to other current nodes, rounded to microseconds.
+                      type: integer
+                      format: int64
+                      minimum: 0
+                    measuredPeers:
+                      description: Number of distinct measured destinations, excluding the source node.
+                      type: integer
+                      format: int64
+                      minimum: 1
+              # ===== END M2 =====
               nodeCount:
                 description: The total number of nodes in the cluster
                 format: int64

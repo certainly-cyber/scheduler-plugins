@@ -28,4 +28,9 @@ profiles:
           namespaces:
             - "default"
           weightsName: "UserDefined" # or Dijkstra
+          # ===== BEGIN M1/M2 =====
+          enableIntraDeploymentDependency: true # Filter and Score.
+          intraDeploymentMaxNetworkCost: 20 # Optional M1 limit (0..10000). Default: 20.
+          enableColdStartOptimization: true # Read NetworkTopology.status.nodeAverageLatency.
+          # ===== END M1/M2 =====
           networkTopologyName: "net-topology-test"

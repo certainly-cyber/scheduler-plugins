@@ -363,6 +363,11 @@ func autoConvert_v1_NetworkOverheadArgs_To_config_NetworkOverheadArgs(in *Networ
 	if err := metav1.Convert_Pointer_string_To_string(&in.NetworkTopologyName, &out.NetworkTopologyName, s); err != nil {
 		return err
 	}
+	// ===== BEGIN M1/M2 =====
+	out.EnableIntraDeploymentDependency = in.EnableIntraDeploymentDependency
+	out.IntraDeploymentMaxNetworkCost = in.IntraDeploymentMaxNetworkCost
+	out.EnableColdStartOptimization = in.EnableColdStartOptimization
+	// ===== END M1/M2 =====
 	return nil
 }
 
@@ -379,6 +384,11 @@ func autoConvert_config_NetworkOverheadArgs_To_v1_NetworkOverheadArgs(in *config
 	if err := metav1.Convert_string_To_Pointer_string(&in.NetworkTopologyName, &out.NetworkTopologyName, s); err != nil {
 		return err
 	}
+	// ===== BEGIN M1/M2 =====
+	out.EnableIntraDeploymentDependency = in.EnableIntraDeploymentDependency
+	out.IntraDeploymentMaxNetworkCost = in.IntraDeploymentMaxNetworkCost
+	out.EnableColdStartOptimization = in.EnableColdStartOptimization
+	// ===== END M1/M2 =====
 	return nil
 }
 

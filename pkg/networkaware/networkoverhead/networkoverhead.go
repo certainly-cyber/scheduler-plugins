@@ -31,6 +31,9 @@ import (
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/klog/v2"
 	fwk "k8s.io/kube-scheduler/framework"
+	// ===== BEGIN M1 =====
+	"k8s.io/utils/ptr"
+	// ===== END M1 =====
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	pluginconfig "sigs.k8s.io/scheduler-plugins/apis/config"
@@ -91,6 +94,11 @@ type NetworkOverhead struct {
 	namespaces  []string
 	weightsName string
 	ntName      string
+	// ===== BEGIN M1/M2 =====
+	enableIntraDeploymentDependency bool
+	intraDeploymentMaxNetworkCost   *int64
+	enableColdStartOptimization     bool
+	// ===== END M1/M2 =====
 }
 
 // PreFilterState computed at PreFilter and used at Filter and Score.
@@ -241,6 +249,12 @@ func getArgs(obj runtime.Object) (*pluginconfig.NetworkOverheadArgs, error) {
 		return nil, fmt.Errorf("want args to be of type NetworkOverhead, got %T", obj)
 	}
 
+	// ===== BEGIN M1 =====
+	// Keep the same range as AppGroup DependenciesInfo.MaxNetworkCost.
+	if limit := NetworkOverheadArgs.IntraDeploymentMaxNetworkCost; limit != nil && (*limit < 0 || *limit > MaxCost) {
+		return nil, fmt.Errorf("intraDeploymentMaxNetworkCost must be between 0 and %d, got %d", MaxCost, *limit)
+	}
+	// ===== END M1 =====
 	return NetworkOverheadArgs, nil
 }
 
@@ -273,6 +287,11 @@ func New(ctx context.Context, obj runtime.Object, handle fwk.Handle) (fwk.Plugin
 		namespaces:  args.Namespaces,
 		weightsName: args.WeightsName,
 		ntName:      args.NetworkTopologyName,
+		// ===== BEGIN M1/M2 =====
+		enableIntraDeploymentDependency: args.EnableIntraDeploymentDependency,
+		intraDeploymentMaxNetworkCost:   args.IntraDeploymentMaxNetworkCost,
+		enableColdStartOptimization:     args.EnableColdStartOptimization,
+		// ===== END M1/M2 =====
 	}
 	return no, nil
 }
@@ -324,15 +343,12 @@ func (no *NetworkOverhead) PreFilter(ctx context.Context, state fwk.CycleState, 
 	// Sort Costs if manual weights were selected
 	no.sortNetworkTopologyCosts(networkTopology)
 
-	// Get Dependencies of the given pod
-	dependencyList := networkawareutil.GetDependencyList(pod, appGroup)
-	score := false
-
-	// If the pod has no dependencies, return
-	if dependencyList == nil {
-		score = true
-		//	return nil, fwk.NewStatus(fwk.Success, "Pod has no dependencies, return")
-	}
+	// ===== BEGIN M1/M2 =====
+	// Reuse the upstream dependency scan. M2 only needs to know if the selector is registered.
+	dependencyList, workloadIndex := networkawareutil.GetDependencyListAndWorkloadIndex(pod, appGroup)
+	useM1 := no.enableIntraDeploymentDependency && workloadIndex >= 0
+	useM2 := no.enableColdStartOptimization && workloadIndex >= 0
+	// ===== END M1/M2 =====
 
 	// Get pods from lister
 	selector := labels.Set(map[string]string{agv1alpha1.AppGroupLabel: agName}).AsSelector()
@@ -341,24 +357,47 @@ func (no *NetworkOverhead) PreFilter(ctx context.Context, state fwk.CycleState, 
 		return nil, fwk.NewStatus(fwk.Success, "Error while returning pods from appGroup, return")
 	}
 
-	// Return if pods are not yet allocated for the AppGroup...
-	if len(pods) == 0 {
-		score = true
-		//	return nil, fwk.NewStatus(fwk.Success, "No pods yet allocated, return")
+	// ===== BEGIN M1 =====
+	// Only M1 reads the workload itself. Keep an explicit self-dependency and its limit.
+	var implicitSelector string
+	if useM1 {
+		self := appGroup.Spec.Workloads[workloadIndex].Workload
+		if !hasDependency(dependencyList, self.Selector) {
+			dependencyList = append(dependencyList, agv1alpha1.DependenciesInfo{
+				Workload:       self,
+				MaxNetworkCost: ptr.Deref(no.intraDeploymentMaxNetworkCost, defaultIntraDeploymentMaxNetworkCost),
+			})
+			implicitSelector = self.Selector
+		}
 	}
+	// ===== END M1 =====
 
-	// Pods already scheduled: Get Scheduled List (Deployment name, replicaID, hostname)
-	var scheduledList networkawareutil.ScheduledList
-	if len(pods) != 0 {
-		scheduledList = networkawareutil.GetScheduledList(pods)
+	// ===== BEGIN M1/M2 =====
+	// Drop the incoming Pod before converting the list. Unrelated assigned Pods stay.
+	if useM1 || useM2 {
+		pods = no.excludeInvalidReplicas(pods, pod, implicitSelector)
 	}
+	scheduledList := networkawareutil.GetScheduledList(pods)
+	scoreEqually := len(dependencyList) == 0 || len(scheduledList) == 0
+	// ===== END M1/M2 =====
 
-	// Check if scheduledList is empty...
-	if len(scheduledList) == 0 {
-		score = true
-		//	logger.Error(nil, "Scheduled list is empty, return")
-		//	return nil, fwk.NewStatus(fwk.Success, "Scheduled list is empty, return")
+	// ===== BEGIN M2 =====
+	// Only M2 checks for a cold start. A matching Pod with zero cost is still a match.
+	var coldStart map[string]ntv1alpha1.NodeLatency
+	if useM2 && !hasAssignedDependency(scheduledList, dependencyList) {
+		coldStart = networkTopology.Status.NodeAverageLatency
+		scoreEqually = len(coldStart) == 0
 	}
+	// ===== END M2 =====
+
+	// ===== BEGIN M1/M2 =====
+	if useM1 || useM2 {
+		logger.V(4).Info("NetworkOverhead dependencies", "pod", klog.KObj(pod),
+			"intraEnabled", useM1, "coldStartEnabled", useM2,
+			"dependencies", len(dependencyList), "assignedPods", len(scheduledList),
+			"coldStart", len(coldStart) > 0, "scoreEqually", scoreEqually)
+	}
+	// ===== END M1/M2 =====
 
 	// Get all nodes
 	nodeList, err := no.handle.SnapshotSharedLister().NodeInfos().List()
@@ -392,11 +431,24 @@ func (no *NetworkOverhead) PreFilter(ctx context.Context, state fwk.CycleState, 
 		no.populateStatisticsMap(logger, statisticsMap, networkTopology, region, zone, segment)
 		// logger.V(6).Info("Map", "statisticsMap", statisticsMap)
 
-		// costMap is only needed when there are scheduled pods to compare against.
-		// Skip building it (and nodeCostMap) when score==true to avoid unnecessary work.
-		if score {
+		// ===== BEGIN M2 =====
+		// Statistics above still feed the original Filter, including on a cold start.
+		if scoreEqually {
 			continue
 		}
+		if coldStart != nil {
+			name := nodeInfo.Node().Name
+			latency, ok := coldStart[name]
+			if !ok || latency.MeasuredPeers <= 0 || latency.AverageMicroseconds < 0 {
+				finalCostMap[name] = missingNodeLatency
+				continue
+			}
+			finalCostMap[name] = latency.AverageMicroseconds
+			logger.V(6).Info("NetworkOverhead cold start", "node", name,
+				"averageMicroseconds", latency.AverageMicroseconds, "measuredPeers", latency.MeasuredPeers)
+			continue
+		}
+		// ===== END M2 =====
 
 		// Create map for cost / destinations. Search for requirements faster...
 		costMap := make(map[networkawareutil.CostKey]int64)
@@ -408,6 +460,8 @@ func (no *NetworkOverhead) PreFilter(ctx context.Context, state fwk.CycleState, 
 		// Update nodeCostMap
 		nodeCostMap[nodeInfo.Node().Name] = costMap
 
+		// ===== BEGIN M1 =====
+		// Each matching replica now contributes to both the requirement counts and the cost.
 		// Get Satisfied and Violated number of dependencies
 		if len(scheduledList) != 0 && dependencyList != nil {
 			satisfied, violated, ok := checkMaxNetworkCostRequirements(logger, scheduledList, dependencyList, nodeInfo, region, zone, costMap, no)
@@ -428,6 +482,7 @@ func (no *NetworkOverhead) PreFilter(ctx context.Context, state fwk.CycleState, 
 			logger.V(6).Info("Node final cost", "cost", cost)
 			finalCostMap[nodeInfo.Node().Name] = cost
 		}
+		// ===== END M1 =====
 	}
 
 	appGroupStatisticsAvgBandwidth := appGroup.Status.AppGroupStatistics.AvgBandwidth
@@ -439,7 +494,9 @@ func (no *NetworkOverhead) PreFilter(ctx context.Context, state fwk.CycleState, 
 
 	// Update PreFilter State
 	preFilterState = &PreFilterState{
-		scoreEqually:                   score,
+		// ===== BEGIN M1/M2 =====
+		scoreEqually: scoreEqually,
+		// ===== END M1/M2 =====
 		agName:                         agName,
 		appGroup:                       appGroup,
 		networkTopology:                networkTopology,
@@ -667,8 +724,27 @@ func (no *NetworkOverhead) NormalizeScore(ctx context.Context,
 		return nil
 	}
 
+	// ===== BEGIN M2 =====
+	// Missing nodes must not set the minimum or dilute the measured range.
+	// Only feasible nodes are present here. If none has data, they all get 0.
+	if minCost == missingNodeLatency {
+		minCost = maxCost
+		for _, node := range scores {
+			if node.Score != missingNodeLatency && node.Score < minCost {
+				minCost = node.Score
+			}
+		}
+	}
+	// ===== END M2 =====
+
 	var normCost float64
 	for i := range scores {
+		// ===== BEGIN M2 =====
+		if scores[i].Score == missingNodeLatency {
+			scores[i].Score = fwk.MinNodeScore
+			continue
+		}
+		// ===== END M2 =====
 		if maxCost != minCost { // If max != min
 			// node_normalized_cost = MAX_SCORE * ( ( nodeScore - minCost) / (maxCost - minCost)
 			// nodeScore = MAX_SCORE - node_normalized_cost

@@ -262,26 +262,36 @@ func FindTopologyKey(topologyList []ntv1alpha1.TopologyInfo, key ntv1alpha1.Topo
 	return ntv1alpha1.OriginList{}
 }
 
-// GetDependencyList : get workload dependencies established in the AppGroup CR
+// ===== BEGIN M1/M2 =====
+
+// GetDependencyList keeps the original API for callers that only need dependencies.
 func GetDependencyList(pod *v1.Pod, ag *agv1alpha1.AppGroup) []agv1alpha1.DependenciesInfo {
-
-	// Check Dependencies of the given pod
-	var dependencyList []agv1alpha1.DependenciesInfo
-
-	// Get Labels of the given pod
-	podLabels := pod.GetLabels()
-
-	for _, w := range ag.Spec.Workloads {
-		if w.Workload.Selector == podLabels[agv1alpha1.AppGroupSelectorLabel] {
-			for _, dependency := range w.Dependencies {
-				dependencyList = append(dependencyList, dependency)
-			}
-		}
-	}
-
-	// Return the dependencyList
-	return dependencyList
+	deps, _ := GetDependencyListAndWorkloadIndex(pod, ag)
+	return deps
 }
+
+// GetDependencyListAndWorkloadIndex also reports the first declared workload
+// matching a non-empty selector. A registered workload can have no dependencies.
+// An index of -1 means the selector is missing or unknown.
+func GetDependencyListAndWorkloadIndex(pod *v1.Pod, ag *agv1alpha1.AppGroup) ([]agv1alpha1.DependenciesInfo, int) {
+	selector := GetPodAppGroupSelector(pod)
+	var deps []agv1alpha1.DependenciesInfo
+	index := -1
+	for i := range ag.Spec.Workloads {
+		w := &ag.Spec.Workloads[i]
+		if w.Workload.Selector != selector {
+			continue
+		}
+		if selector != "" && index == -1 {
+			index = i
+		}
+		// Preserve the original ordering and copy the dependencies for this cycle.
+		deps = append(deps, w.Dependencies...)
+	}
+	return deps, index
+}
+
+// ===== END M1/M2 =====
 
 // GetScheduledList : get Pods already scheduled in the cluster for that specific AppGroup
 func GetScheduledList(pods []*v1.Pod) ScheduledList {

@@ -191,6 +191,13 @@ func (in *NetworkOverheadArgs) DeepCopyInto(out *NetworkOverheadArgs) {
 		*out = new(string)
 		**out = **in
 	}
+	// ===== BEGIN M1 =====
+	if in.IntraDeploymentMaxNetworkCost != nil {
+		in, out := &in.IntraDeploymentMaxNetworkCost, &out.IntraDeploymentMaxNetworkCost
+		*out = new(int64)
+		**out = **in
+	}
+	// ===== END M1 =====
 	return
 }
 

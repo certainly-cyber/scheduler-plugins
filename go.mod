@@ -188,3 +188,7 @@ replace k8s.io/externaljwt => k8s.io/externaljwt v0.36.4
 replace k8s.io/sample-cli-plugin => k8s.io/sample-cli-plugin v0.36.4
 
 replace k8s.io/sample-controller => k8s.io/sample-controller v0.36.4
+
+// ===== BEGIN M2 =====
+replace github.com/diktyo-io/networktopology-api => ../networktopology-api
+// ===== END M2 =====

@@ -286,6 +286,19 @@ type NetworkOverheadArgs struct {
 
 	// The NetworkTopology CRD name
 	NetworkTopologyName *string `json:"networkTopologyName,omitempty"`
+
+	// ===== BEGIN M1/M2 =====
+	// EnableIntraDeploymentDependency adds a self-dependency for filtering and scoring.
+	// An explicit self-dependency takes precedence. Default: false.
+	EnableIntraDeploymentDependency bool `json:"enableIntraDeploymentDependency,omitempty"`
+
+	// IntraDeploymentMaxNetworkCost applies only to automatic self-dependencies.
+	// Allowed range: 0..10000. Omitted: 20. Zero is an explicit limit.
+	IntraDeploymentMaxNetworkCost *int64 `json:"intraDeploymentMaxNetworkCost,omitempty"`
+
+	// EnableColdStartOptimization reads controller-provided node latency when no dependency Pod is assigned. Default: false.
+	EnableColdStartOptimization bool `json:"enableColdStartOptimization,omitempty"`
+	// ===== END M1/M2 =====
 }
 
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
