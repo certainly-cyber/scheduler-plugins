@@ -79,7 +79,7 @@ See the [argument definitions](apis/config/v1/types.go) and the complete [AppGro
                         Filter (existing checks)
                                     |
                                     v
-                       Score (selected raw values)
+                                  Score 
                                     |
                                     v
                              NormalizeScore
