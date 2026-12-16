@@ -18,6 +18,7 @@ package networkoverhead
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	ag "github.com/diktyo-io/appgroup-api/pkg/apis/appgroup/v1alpha1"
@@ -37,6 +38,9 @@ import (
 
 // ===== BEGIN M1/M2 =====
 
+// N4 contributes to the means but is outside the three-node scoring set.
+const scoringCandidateCount = 3
+
 type dependencyTestHandle struct {
 	fwk.Handle
 	snapshot fwk.SharedLister
@@ -44,22 +48,48 @@ type dependencyTestHandle struct {
 
 func (h dependencyTestHandle) SnapshotSharedLister() fwk.SharedLister { return h.snapshot }
 
+// Rows are sources and columns are destinations. Each millisecond is one
+// UserDefined cost unit. Return a copy so tests can change individual links.
+func dependencyLatencies() [4][4]int64 {
+	return [4][4]int64{
+		{0, 10, 6, 20},
+		{1, 0, 2, 21},
+		{6, 2, 0, 19},
+		{20, 21, 19, 0},
+	}
+}
+
 func dependencyTestTopology() *nt.NetworkTopology {
+	return topologyFromLatency(dependencyLatencies())
+}
+
+func topologyFromLatency(ms [4][4]int64) *nt.NetworkTopology {
+	var origins nt.OriginList
+	averages := make(map[string]nt.NodeLatency, len(ms))
+	for i, row := range ms {
+		var costs nt.CostList
+		var sum int64
+		for j, value := range row {
+			if i == j {
+				continue
+			}
+			costs = append(costs, nt.CostInfo{Destination: fmt.Sprintf("Z%d", j+1), NetworkCost: value})
+			sum += value
+		}
+		origins = append(origins, nt.OriginInfo{Origin: fmt.Sprintf("Z%d", i+1), CostList: costs})
+		// Simulate controller status. Exclude only the diagonal and round once.
+		peers := int64(len(costs))
+		averages[fmt.Sprintf("n%d", i+1)] = nt.NodeLatency{
+			AverageMicroseconds: (sum*1000 + peers/2) / peers,
+			MeasuredPeers:       peers,
+		}
+	}
 	return &nt.NetworkTopology{
 		ObjectMeta: metav1.ObjectMeta{Name: "nt", Namespace: "default", UID: "nt-uid"},
-		Status: nt.NetworkTopologyStatus{NodeAverageLatency: map[string]nt.NodeLatency{
-			"n1": {AverageMicroseconds: 5500, MeasuredPeers: 2},
-			"n2": {AverageMicroseconds: 3500, MeasuredPeers: 2},
-			"n3": {AverageMicroseconds: 4000, MeasuredPeers: 2},
-		}},
+		Status:     nt.NetworkTopologyStatus{NodeAverageLatency: averages},
 		Spec: nt.NetworkTopologySpec{Weights: nt.WeightList{{
 			Name: "UserDefined", TopologyList: nt.TopologyList{{
-				TopologyKey: nt.NetworkTopologyZone,
-				OriginList: nt.OriginList{
-					{Origin: "Z1", CostList: nt.CostList{{Destination: "Z1", NetworkCost: 1}, {Destination: "Z2", NetworkCost: 5}, {Destination: "Z3", NetworkCost: 6}}},
-					{Origin: "Z2", CostList: nt.CostList{{Destination: "Z1", NetworkCost: 5}, {Destination: "Z2", NetworkCost: 1}, {Destination: "Z3", NetworkCost: 2}}},
-					{Origin: "Z3", CostList: nt.CostList{{Destination: "Z1", NetworkCost: 6}, {Destination: "Z2", NetworkCost: 2}, {Destination: "Z3", NetworkCost: 1}}},
-				},
+				TopologyKey: nt.NetworkTopologyZone, OriginList: origins,
 			}},
 		}}},
 	}
@@ -82,6 +112,7 @@ func runDependencyScoringWithLimit(t *testing.T, intra, cold bool, limit *int64,
 		st.MakeNode().Name("n1").Label(v1.LabelTopologyZone, "Z1").Obj(),
 		st.MakeNode().Name("n2").Label(v1.LabelTopologyZone, "Z2").Obj(),
 		st.MakeNode().Name("n3").Label(v1.LabelTopologyZone, "Z3").Obj(),
+		st.MakeNode().Name("n4").Label(v1.LabelTopologyZone, "Z4").Obj(),
 	}
 	snapshot := newTestSharedLister(nil, nodes)
 	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
@@ -107,7 +138,7 @@ func runDependencyScoringWithLimit(t *testing.T, intra, cold bool, limit *int64,
 
 func TestNetworkOverheadPlacement(t *testing.T) {
 	// p1 -> p2 -> p3. Original same-host cost in this PR is zero.
-	type scores = [3]int64
+	type scores = [scoringCandidateCount]int64
 	b := dependencyTestPod("p2", "b", "n1")
 	a1 := dependencyTestPod("p1", "a1", "n2")
 	a2 := dependencyTestPod("p1", "a2", "n2")
@@ -129,25 +160,25 @@ func TestNetworkOverheadPlacement(t *testing.T) {
 	}{
 		{"off-first", false, false, "p3", nil, scores{}, scores{}},
 		{"intra-first", true, false, "p3", nil, scores{}, scores{}},
-		{"cold-first", false, true, "p3", nil, scores{5500, 3500, 4000}, scores{0, 100, 75}},
-		{"first-no-edges", true, true, "p3", nil, scores{5500, 3500, 4000}, scores{0, 100, 75}},
-		{"first-with-edges", true, true, "p1", nil, scores{5500, 3500, 4000}, scores{0, 100, 75}},
-		{"unrelated-and-pending", true, true, "p1", []*v1.Pod{other, dependencyTestPod("p2", "pending", "")}, scores{5500, 3500, 4000}, scores{0, 100, 75}},
-		{"same-name-or-other-namespace", true, true, "p3", []*v1.Pod{foreign, dependencyTestPod("p3", "incoming", "n1")}, scores{5500, 3500, 4000}, scores{0, 100, 75}},
-		{"stale-replicas", true, true, "p3", []*v1.Pod{done, terminating, dependencyTestPod("p3", "gone", "removed-node")}, scores{5500, 3500, 4000}, scores{0, 100, 75}},
+		{"cold-first", false, true, "p3", nil, scores{12000, 8000, 9000}, scores{0, 100, 75}},
+		{"first-no-edges", true, true, "p3", nil, scores{12000, 8000, 9000}, scores{0, 100, 75}},
+		{"first-with-edges", true, true, "p1", nil, scores{12000, 8000, 9000}, scores{0, 100, 75}},
+		{"unrelated-and-pending", true, true, "p1", []*v1.Pod{other, dependencyTestPod("p2", "pending", "")}, scores{12000, 8000, 9000}, scores{0, 100, 75}},
+		{"same-name-or-other-namespace", true, true, "p3", []*v1.Pod{foreign, dependencyTestPod("p3", "incoming", "n1")}, scores{12000, 8000, 9000}, scores{0, 100, 75}},
+		{"stale-replicas", true, true, "p3", []*v1.Pod{done, terminating, dependencyTestPod("p3", "gone", "removed-node")}, scores{12000, 8000, 9000}, scores{0, 100, 75}},
 		{"off-replica", false, false, "p3", []*v1.Pod{other}, scores{}, scores{}},
 		{"intra-replica", true, false, "p3", []*v1.Pod{other}, scores{6, 2, 0}, scores{0, 67, 100}},
-		{"cold-replica", false, true, "p3", []*v1.Pod{other}, scores{5500, 3500, 4000}, scores{0, 100, 75}},
+		{"cold-replica", false, true, "p3", []*v1.Pod{other}, scores{12000, 8000, 9000}, scores{0, 100, 75}},
 		{"intra-stale", true, false, "p3", []*v1.Pod{done, terminating}, scores{}, scores{}},
-		{"cold-unrelated", false, true, "p1", []*v1.Pod{other, dependencyTestPod("p2", "pending", "")}, scores{5500, 3500, 4000}, scores{0, 100, 75}},
+		{"cold-unrelated", false, true, "p1", []*v1.Pod{other, dependencyTestPod("p2", "pending", "")}, scores{12000, 8000, 9000}, scores{0, 100, 75}},
 		{"intra-unrelated", true, false, "p1", []*v1.Pod{other}, scores{}, scores{}},
 		{"only-replica", true, true, "p3", []*v1.Pod{other}, scores{6, 2, 0}, scores{0, 67, 100}},
-		{"explicit-only", true, true, "p1", []*v1.Pod{b}, scores{0, 5, 6}, scores{100, 17, 0}},
-		{"off-split", false, false, "p1", split, scores{0, 5, 6}, scores{100, 17, 0}},
-		{"intra-split", true, false, "p1", split, scores{10, 5, 10}, scores{0, 100, 0}},
-		{"cold-split", false, true, "p1", split, scores{0, 5, 6}, scores{100, 17, 0}},
+		{"explicit-only", true, true, "p1", []*v1.Pod{b}, scores{0, 1, 6}, scores{100, 84, 0}},
+		{"off-split", false, false, "p1", split, scores{0, 1, 6}, scores{100, 84, 0}},
+		{"intra-split", true, false, "p1", split, scores{20, 1, 10}, scores{0, 100, 53}},
+		{"cold-split", false, true, "p1", split, scores{0, 1, 6}, scores{100, 84, 0}},
 		{"cold-unknown", false, true, "unlisted", nil, scores{}, scores{}},
-		{"on-split", true, true, "p1", split, scores{10, 5, 10}, scores{0, 100, 0}},
+		{"on-split", true, true, "p1", split, scores{20, 1, 10}, scores{0, 100, 53}},
 		{"unknown-workload", true, true, "unlisted", []*v1.Pod{b}, scores{}, scores{}},
 		{"missing-selector", true, true, "", nil, scores{}, scores{}},
 	} {
@@ -158,7 +189,7 @@ func TestNetworkOverheadPlacement(t *testing.T) {
 			pl, state, snapshot := runDependencyScoring(t, tc.intra, tc.cold, group, dependencyTestTopology(), pod, tc.peers...)
 			var got scores
 			var list fwk.NodeScoreList
-			for i, n := range snapshot.nodes {
+			for i, n := range snapshot.nodes[:scoringCandidateCount] {
 				info := snapshot.nodeInfoMap[n.Name]
 				if s := pl.Filter(context.Background(), state, pod, info); !s.IsSuccess() {
 					t.Fatal(n.Name, s)
@@ -188,7 +219,7 @@ func TestNetworkOverheadPlacement(t *testing.T) {
 }
 
 func TestNetworkOverheadSharedDependencies(t *testing.T) {
-	// At n1 the cost to b@n2 is 5, above the external limit of 3.
+	// At n1 the cost to b@n2 is 10, above the external limit of 3.
 	pod := dependencyTestPod("p1", "incoming", "")
 	b := dependencyTestPod("p2", "b", "n2")
 	a1 := dependencyTestPod("p1", "a1", "n1")
@@ -202,13 +233,13 @@ func TestNetworkOverheadSharedDependencies(t *testing.T) {
 		satisfied, violated, cost int64
 		code                      fwk.Code
 	}{
-		{"off", false, false, peers, 0, 1, 5, fwk.Unschedulable},
-		{"cold-only", false, true, peers, 0, 1, 5, fwk.Unschedulable},
-		{"one-replica-ties", true, false, peers[:2], 1, 1, 5, fwk.Success},
-		{"two-replicas", true, false, peers, 2, 1, 5, fwk.Success},
-		{"both", true, true, peers, 2, 1, 5, fwk.Success},
-		{"remote-replica", true, true, []*v1.Pod{b, dependencyTestPod("p1", "a", "n3")}, 1, 1, 11, fwk.Success},
-		{"more-violations", true, true, []*v1.Pod{a1, b, dependencyTestPod("p2", "b2", "n2")}, 1, 2, 10, fwk.Unschedulable},
+		{"off", false, false, peers, 0, 1, 10, fwk.Unschedulable},
+		{"cold-only", false, true, peers, 0, 1, 10, fwk.Unschedulable},
+		{"one-replica-ties", true, false, peers[:2], 1, 1, 10, fwk.Success},
+		{"two-replicas", true, false, peers, 2, 1, 10, fwk.Success},
+		{"both", true, true, peers, 2, 1, 10, fwk.Success},
+		{"remote-replica", true, true, []*v1.Pod{b, dependencyTestPod("p1", "a", "n3")}, 1, 1, 16, fwk.Success},
+		{"more-violations", true, true, []*v1.Pod{a1, b, dependencyTestPod("p2", "b2", "n2")}, 1, 2, 20, fwk.Unschedulable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			group := GetAppGroupCRBasic()
@@ -257,31 +288,37 @@ func TestNetworkOverheadMultipleDependencies(t *testing.T) {
 		t.Fatal(err)
 	}
 	sat, vio, cost := data.satisfiedMap["n1"], data.violatedMap["n1"], data.finalCostMap["n1"]
-	if sat != 1 || vio != 0 || cost != 5 {
+	if sat != 1 || vio != 0 || cost != 10 {
 		t.Fatalf("expected A1 exactly once under its own limit, got satisfied=%d violated=%d cost=%d", sat, vio, cost)
 	}
 }
 
 func TestNetworkOverheadSelfDependencyLimit(t *testing.T) {
 	pod := dependencyTestPod("p3", "incoming", "")
-	peer := dependencyTestPod("p3", "peer", "n2")
 	for _, tc := range []struct {
-		name                                     string
+		name, candidate, host                    string
 		configured                               *int64
 		wantLimit, linkCost, satisfied, violated int64
 		code                                     fwk.Code
 	}{
-		{"at-limit", nil, 20, 20, 1, 0, fwk.Success},
-		{"over-limit", nil, 20, 21, 0, 1, fwk.Unschedulable},
-		{"custom-at-limit", ptr.To[int64](5), 5, 5, 1, 0, fwk.Success},
-		{"custom-over-limit", ptr.To[int64](4), 4, 5, 0, 1, fwk.Unschedulable},
-		{"explicit-zero-at-limit", ptr.To[int64](0), 0, 0, 1, 0, fwk.Success},
-		{"explicit-zero-over-limit", ptr.To[int64](0), 0, 1, 0, 1, fwk.Unschedulable},
-		{"maximum", ptr.To[int64](10000), 10000, 10000, 1, 0, fwk.Success},
+		{"at-limit", "n1", "n4", nil, 20, 20, 1, 0, fwk.Success},
+		{"over-limit", "n2", "n4", nil, 20, 21, 0, 1, fwk.Unschedulable},
+		{"custom-at-limit", "n1", "n3", ptr.To[int64](6), 6, 6, 1, 0, fwk.Success},
+		{"custom-over-limit", "n1", "n3", ptr.To[int64](5), 5, 6, 0, 1, fwk.Unschedulable},
+		{"second-link-at-limit", "n2", "n3", ptr.To[int64](2), 2, 2, 1, 0, fwk.Success},
+		{"explicit-zero-over-limit", "n2", "n3", ptr.To[int64](0), 0, 2, 0, 1, fwk.Unschedulable},
+		{"explicit-zero-at-limit", "n1", "n2", ptr.To[int64](0), 0, 0, 1, 0, fwk.Success},
+		{"maximum", "n1", "n2", ptr.To[int64](10000), 10000, 10000, 1, 0, fwk.Success},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			topology := dependencyTestTopology()
-			topology.Spec.Weights[0].TopologyList[0].OriginList[0].CostList[1].NetworkCost = tc.linkCost
+			peer := dependencyTestPod("p3", "peer", tc.host)
+			ms := dependencyLatencies()
+			// Only the two synthetic boundary cases change a link. Rebuild
+			// both the cost and the mean from the modified row.
+			if tc.linkCost == 0 || tc.linkCost == MaxCost {
+				ms[0][1] = tc.linkCost
+			}
+			topology := topologyFromLatency(ms)
 			pl, state, nodes := runDependencyScoringWithLimit(t, true, true, tc.configured, GetAppGroupCRBasic(), topology, pod, peer)
 			data, err := getPreFilterState(state)
 			if err != nil {
@@ -290,13 +327,13 @@ func TestNetworkOverheadSelfDependencyLimit(t *testing.T) {
 			if len(data.dependencyList) != 1 || data.dependencyList[0].MaxNetworkCost != tc.wantLimit {
 				t.Fatalf("unexpected automatic dependency: %v", data.dependencyList)
 			}
-			status := pl.Filter(context.Background(), state, pod, nodes.nodeInfoMap["n1"])
-			t.Logf("M1 limit=%d link=%d satisfied=%d violated=%d raw=%d filter=%v",
-				data.dependencyList[0].MaxNetworkCost, tc.linkCost, data.satisfiedMap["n1"], data.violatedMap["n1"], data.finalCostMap["n1"], status.Code())
-			if data.satisfiedMap["n1"] != tc.satisfied || data.violatedMap["n1"] != tc.violated ||
-				data.finalCostMap["n1"] != tc.linkCost || status.Code() != tc.code {
+			status := pl.Filter(context.Background(), state, pod, nodes.nodeInfoMap[tc.candidate])
+			t.Logf("M1 %s -> %s limit=%d link=%d satisfied=%d violated=%d raw=%d filter=%v", tc.candidate, tc.host,
+				data.dependencyList[0].MaxNetworkCost, tc.linkCost, data.satisfiedMap[tc.candidate], data.violatedMap[tc.candidate], data.finalCostMap[tc.candidate], status.Code())
+			if data.satisfiedMap[tc.candidate] != tc.satisfied || data.violatedMap[tc.candidate] != tc.violated ||
+				data.finalCostMap[tc.candidate] != tc.linkCost || status.Code() != tc.code {
 				t.Fatalf("cost %d: satisfied=%d violated=%d cost=%d filter=%v", tc.linkCost,
-					data.satisfiedMap["n1"], data.violatedMap["n1"], data.finalCostMap["n1"], status.Code())
+					data.satisfiedMap[tc.candidate], data.violatedMap[tc.candidate], data.finalCostMap[tc.candidate], status.Code())
 			}
 		})
 	}
@@ -331,8 +368,8 @@ func TestNetworkOverheadExplicitSelfAndMissingCosts(t *testing.T) {
 			t.Fatal(err)
 		}
 		if len(data.dependencyList) != 1 || data.dependencyList[0].MaxNetworkCost != 4 ||
-			data.violatedMap["n1"] != 1 || data.satisfiedMap["n1"] != 0 || data.finalCostMap["n1"] != 5 {
-			t.Fatalf("intra=%t: expected one explicit self-dependency with limit 4 and cost 5", intra)
+			data.violatedMap["n1"] != 1 || data.satisfiedMap["n1"] != 0 || data.finalCostMap["n1"] != 10 {
+			t.Fatalf("intra=%t: expected one explicit self-dependency with limit 4 and cost 10", intra)
 		}
 		if s := pl.Filter(context.Background(), state, pod, nodes.nodeInfoMap["n1"]); s.Code() != fwk.Unschedulable {
 			t.Fatalf("intra=%t: expected the explicit limit to reject n1, got %v", intra, s)
@@ -349,12 +386,14 @@ func TestNetworkOverheadExplicitSelfAndMissingCosts(t *testing.T) {
 
 func TestNetworkOverheadNodeAverageLatency(t *testing.T) {
 	type measurements = map[string]nt.NodeLatency
-	type scores = [3]int64
+	type scores = [scoringCandidateCount]int64
 	measured := func(us int64) nt.NodeLatency {
-		return nt.NodeLatency{AverageMicroseconds: us, MeasuredPeers: 2}
+		return nt.NodeLatency{AverageMicroseconds: us, MeasuredPeers: 3}
 	}
-	// The zone weights favor n2. Node measurements favor n1, including a
-	// genuine zero that must remain distinguishable from a missing entry.
+	// Inject incomplete or inconsistent controller status only in these edge cases.
+	// A measured zero must remain distinguishable from a missing entry.
+	partial := dependencyTestTopology().Status.NodeAverageLatency
+	delete(partial, "n2")
 	reversed := measurements{"n1": measured(0), "n2": measured(8000), "n3": measured(2000)}
 	for _, tc := range []struct {
 		name      string
@@ -365,7 +404,7 @@ func TestNetworkOverheadNodeAverageLatency(t *testing.T) {
 		{"weights-without-status", nil, false, scores{}},
 		{"status-without-weights", reversed, true, scores{100, 0, 75}},
 		{"status-overrides-zone-ranking", reversed, false, scores{100, 0, 75}},
-		{"partial-status", measurements{"n1": measured(4000), "n3": measured(1000)}, false, scores{0, 0, 100}},
+		{"partial-status", partial, false, scores{0, 0, 100}},
 		{"single-known-zero", measurements{"n2": measured(0)}, false, scores{0, 100, 0}},
 		{"invalid-peer-counts", measurements{
 			"n1": {AverageMicroseconds: 1, MeasuredPeers: 0},
@@ -385,7 +424,7 @@ func TestNetworkOverheadNodeAverageLatency(t *testing.T) {
 			pod := dependencyTestPod("p3", "incoming", "")
 			pl, state, snapshot := runDependencyScoring(t, false, true, GetAppGroupCRBasic(), topology, pod)
 			var list fwk.NodeScoreList
-			for _, node := range snapshot.nodes {
+			for _, node := range snapshot.nodes[:scoringCandidateCount] {
 				info := snapshot.nodeInfoMap[node.Name]
 				if s := pl.Filter(ctx, state, pod, info); !s.IsSuccess() {
 					t.Fatal(node.Name, s)
@@ -413,7 +452,7 @@ func TestNetworkOverheadNodeAverageLatency(t *testing.T) {
 func TestNetworkOverheadIndependentSwitches(t *testing.T) {
 	// Schedule A2. A explicitly depends on B, but only A1 is assigned (n3).
 	// The nearest replica is on n3. The lowest mean latency is on n2.
-	type scores = [3]int64
+	type scores = [scoringCandidateCount]int64
 	for _, tc := range []struct {
 		name            string
 		m1, m2          bool
@@ -423,7 +462,7 @@ func TestNetworkOverheadIndependentSwitches(t *testing.T) {
 	}{
 		{"off", false, false, 1, 0, scores{}, scores{}},
 		{"M1-only", true, false, 2, 1, scores{6, 2, 0}, scores{0, 67, 100}},
-		{"M2-only", false, true, 1, 0, scores{5500, 3500, 4000}, scores{0, 100, 75}},
+		{"M2-only", false, true, 1, 0, scores{12000, 8000, 9000}, scores{0, 100, 75}},
 		{"both", true, true, 2, 1, scores{6, 2, 0}, scores{0, 67, 100}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -440,7 +479,7 @@ func TestNetworkOverheadIndependentSwitches(t *testing.T) {
 			}
 			var raw, normalized scores
 			var list fwk.NodeScoreList
-			for i, n := range nodes.nodes {
+			for i, n := range nodes.nodes[:scoringCandidateCount] {
 				info := nodes.nodeInfoMap[n.Name]
 				if status := pl.Filter(context.Background(), state, pod, info); !status.IsSuccess() ||
 					data.satisfiedMap[n.Name] != tc.satisfied || data.violatedMap[n.Name] != 0 {
@@ -477,7 +516,7 @@ func TestNetworkOverheadM1WithoutColdStart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if data.scoreEqually || len(data.finalCostMap) != 3 {
+	if data.scoreEqually || len(data.finalCostMap) != 4 {
 		t.Fatalf("M1 should use the normal cost loop: equal=%t costs=%v", data.scoreEqually, data.finalCostMap)
 	}
 	for name, cost := range data.finalCostMap {
@@ -493,7 +532,7 @@ func TestNetworkOverheadM2Registration(t *testing.T) {
 		index          int
 		raw            int64
 	}{
-		{"registered-no-dependencies", "p3", 2, 5500},
+		{"registered-no-dependencies", "p3", 2, 12000},
 		{"unknown", "unlisted", -1, 0},
 		{"missing-selector", "", -1, 0},
 	} {
@@ -528,7 +567,7 @@ func TestNetworkOverheadM2ExcludesIncomingPod(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw, status := pl.Score(context.Background(), state, pod, nodes.nodeInfoMap["n1"])
-	if len(data.scheduledList) != 0 || !status.IsSuccess() || raw != 5500 {
+	if len(data.scheduledList) != 0 || !status.IsSuccess() || raw != 12000 {
 		t.Fatalf("incoming Pod suppressed cold start: assigned=%v raw=%d status=%v", data.scheduledList, raw, status)
 	}
 }
@@ -572,7 +611,7 @@ func TestNetworkOverheadLimitDoesNotEnableM1(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(data.dependencyList) != 0 || data.finalCostMap["n1"] != 5500 {
+	if len(data.dependencyList) != 0 || data.finalCostMap["n1"] != 12000 {
 		t.Fatalf("configured limit changed M2-only behavior: deps=%v cost=%v", data.dependencyList, data.finalCostMap)
 	}
 }

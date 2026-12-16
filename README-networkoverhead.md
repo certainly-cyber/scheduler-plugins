@@ -7,6 +7,18 @@ The `NetworkOverhead` plugin now supports two complementary enhancements. Each h
 
 **When both are enabled**, M2 checks the dependency list after M1 updates it. For example, if no dependency Pods are assigned yet, M2 can rank nodes for the first replica, A1. Once A1 is assigned, it counts as a dependency for A2, so the scheduler uses dependency costs to score nodes for A2.
 
+## What changed
+
+| Source | Change |
+| --- | --- |
+| [networkoverhead.go · M1](pkg/networkaware/networkoverhead/networkoverhead.go#L360) | Adds a missing self-dependency to the list shared by Filter and Score. |
+| [networkoverhead.go · M2](pkg/networkaware/networkoverhead/networkoverhead.go#L384) | Selects the cold-start path, [reads each node's mean](pkg/networkaware/networkoverhead/networkoverhead.go#L439) and [excludes missing measurements from normalization](pkg/networkaware/networkoverhead/networkoverhead.go#L728). |
+| [util.go](pkg/networkaware/util/util.go#L276) and [dependency_helpers.go](pkg/networkaware/networkoverhead/dependency_helpers.go#L31) | Find the workload, exclude invalid replicas and check for an assigned dependency. |
+| [Profile arguments](apis/config/v1/types.go#L290), [internal types](apis/config/types.go#L294) and [validation](pkg/networkaware/networkoverhead/networkoverhead.go#L254) | Define the two switches and the M1 limit. [Conversion](apis/config/v1/zz_generated.conversion.go#L366) and deep copies ([v1](apis/config/v1/zz_generated.deepcopy.go#L194), [internal](apis/config/zz_generated.deepcopy.go#L139)) preserve an explicit zero. |
+| [AppGroup profile](manifests/appgroup/scheduler-config.yaml#L31), [NetworkTopology profile](manifests/networktopology/scheduler-config.yaml#L31) and [CRD](manifests/networktopology/crd.yaml#L220) | Show the three options and define the per-node latency status. |
+| [go.mod](go.mod#L193), [image build script](hack/build-images.sh#L51) and Dockerfiles for the [scheduler](build/scheduler/Dockerfile#L19) and [controller](build/controller/Dockerfile#L19) | Include the sibling NetworkTopology API in local and container builds. |
+| [Configuration tests](apis/config/scheme/networkoverhead_test.go#L33) and [scoring tests](pkg/networkaware/networkoverhead/dependency_scoring_test.go#L452) | Check profile decoding, dependency matching, cost limits and normalized scores. |
+
 ## Scheduler configuration
 
 Add the three fields to the `NetworkOverhead` entry under `profiles[].pluginConfig[].args` in `KubeSchedulerConfiguration`. This fragment shows an existing profile with both options enabled.
@@ -93,7 +105,20 @@ M2 checks the final dependency list independently of the M1 switch. An unrelated
 
 A valid latency entry has `measuredPeers > 0` and `averageMicroseconds >= 0`. The scheduler marks a missing or invalid entry internally with `-1`. `NormalizeScore` excludes it from the range and assigns that node zero. If no feasible node has a valid entry, all nodes receive zero. A measured zero is valid.
 
-The [AppGroup lookup](pkg/networkaware/util/util.go) returns the dependencies and workload index in one scan. The [dependency helpers](pkg/networkaware/networkoverhead/dependency_helpers.go) check replicas and matches. The [plugin](pkg/networkaware/networkoverhead/networkoverhead.go) implements the scheduling flow. Paired `BEGIN` and `END` comments identify M1, M2 and shared M1/M2 changes.
+## Shared latency matrix
+
+The [matrix in the Go tests](pkg/networkaware/networkoverhead/dependency_scoring_test.go#L53) gives the outgoing P90 latency in milliseconds from each row to each column. In these tests, each node has its own zone and **one `UserDefined` cost unit equals one millisecond**. This is a choice for the test data. The scheduler applies no unit conversion to dependency costs.
+
+| Source | To N1 (ms) | To N2 (ms) | To N3 (ms) | To N4 (ms) | Mean (µs) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| N1 | — | 10 | 6 | 20 | 12000 |
+| N2 | 1 | — | 2 | 21 | 8000 |
+| N3 | 6 | 2 | — | 19 | 9000 |
+| N4 | 20 | 21 | 19 | — | 20000 |
+
+For example, the cost from N2 to A1 is 2 when A1 is on N3 and 21 when A1 is on N4. Its mean is `(1 + 2 + 21) / 3 = 8 ms = 8000 µs`. The direction matters. N1 → N2 costs 10 and N2 → N1 costs 1. The diagonal has zero placement cost and is excluded from the mean.
+
+The [Go tests](pkg/networkaware/networkoverhead/dependency_scoring_test.go#L66) build the zone costs and simulate controller status from these rows. To repeat the same cases in [KWOK](#kwok-validation), enter the same values in the Netperf ConfigMap and the `UserDefined` weights. The controller calculates the means from the ConfigMap.
 
 ## Go tests
 
@@ -108,7 +133,7 @@ go test -mod=readonly -count=1 ./pkg/networkaware/... ./apis/config/...
 
 ### Test 1. Schedule A2 when only A1 is assigned
 
-A depends on B, but no B Pod is assigned. A1 is on N3. The arrows show the three candidates for A2. N2 has the lowest mean latency and N3 has the lowest cost to A1.
+A depends on B, but no B Pod is assigned. A1 is on N3. The arrows show the three candidates for A2. N4 contributes to the means but cannot host A2 in this case. N2 has the lowest mean latency and N3 has the lowest cost to A1.
 
 ```text
                                     [A2] waiting
@@ -119,7 +144,7 @@ A depends on B, but no B Pod is assigned. A1 is on N3. The arrows show the three
               │               │   │               │   │     [A1]      │
               └───────────────┘   └───────────────┘   └───────────────┘
 Cost to A1            6                   2                   0
-Mean latency       5500 µs             3500 µs             4000 µs
+Mean latency       12000 µs            8000 µs             9000 µs
 ```
 
 `TestNetworkOverheadIndependentSwitches` checks the dependency list, Filter counts, raw costs and normalized scores. Each count pair below is `satisfied / violated` per candidate. Vectors follow N1, N2, N3 order.
@@ -128,63 +153,59 @@ Mean latency       5500 µs             3500 µs             4000 µs
 | --- | --- | --- | --- | --- | --- | --- |
 | Off | Off | `[B]` | 0 / 0 | `[0, 0, 0]` | `[0, 0, 0]` | Tie |
 | On | Off | `[B, A]` | 1 / 0 | `[6, 2, 0]` | `[0, 67, 100]` | N3 |
-| Off | On | `[B]` | 0 / 0 | `[5500, 3500, 4000]` | `[0, 100, 75]` | N2 |
+| Off | On | `[B]` | 0 / 0 | `[12000, 8000, 9000]` | `[0, 100, 75]` | N2 |
 | On | On | `[B, A]` | 1 / 0 | `[6, 2, 0]` | `[0, 67, 100]` | N3 |
 
 All four cases passed. With M2 alone, A1 does not match `[B]`, so the raw values are microseconds. With both options enabled, A1 matches `[B, A]`, so the raw values are dependency costs. The plugin never adds the two quantities together.
 
-For distinct minimum and maximum costs, `NormalizeScore` computes `100 - floor(100 × (cost - min) / (max - min))`. With M1, N2 scores `100 - floor(100 × 2 / 6) = 67`. With M2 alone, N3 scores `100 - floor(100 × 500 / 2000) = 75`.
+For distinct minimum and maximum costs, `NormalizeScore` computes `100 - floor(100 × (cost - min) / (max - min))`. With M1, N2 scores `100 - floor(100 × 2 / 6) = 67`. With M2 alone, N3 scores `100 - floor(100 × 1000 / 4000) = 75`.
 
 ### Test 2. Distinguish missing latency from zero
 
-`TestNetworkOverheadNodeAverageLatency` checks which measurements enter normalization. These cases passed.
+`TestNetworkOverheadNodeAverageLatency` injects missing and zero readings to check which values enter normalization. These cases passed.
 
 | Controller values for N1, N2, N3 (µs) | Observed scores | Reason |
 | --- | --- | --- |
-| `[4000, missing, 1000]` | `[0, 0, 100]` | Only N1 and N3 define the range. |
+| `[12000, missing, 9000]` | `[0, 0, 100]` | Only N1 and N3 define the range. |
 | `[missing, 0, missing]` | `[0, 100, 0]` | N2 has a valid zero and is the only measured candidate. |
 | No entries for the candidates | `[0, 0, 0]` | The plugin has no basis for ranking them. |
 
 ## KWOK validation
 
-The scheduler and NetworkTopology controller ran against a four-node KWOK cluster. Each virtual node occupied a separate zone. We used simulated P90 latency samples and checked scheduler logs, Pod bindings and Kubernetes events. These checks cover control-plane decisions only.
-
 ### Setup
 
-1. Install the AppGroup CRD and the [updated NetworkTopology CRD](manifests/networktopology/crd.yaml). Run the matching controllers. Label nodes N1 through N4 with distinct zones.
-2. Configure `UserDefined` zone costs and supply the controller with the outgoing measurements below. Each row lists destinations in ascending node order, skipping the source. Wait for `status.nodeAverageLatency` to show three measured peers per node.
-3. Create four scheduler profiles, one for each pair of switches. Enable `NetworkOverhead` at `preFilter` and `filter`. Use it as the only `score` plugin with weight 1 to isolate its contribution. Omit `intraDeploymentMaxNetworkCost` in these profiles.
-4. Use a separate AppGroup per case with the dependency A → B. Bind the peer Pod first when one is required. Create A2 with the corresponding `spec.schedulerName` and required node affinity for the stated candidates.
+1. Use four Ready nodes in distinct zones. Set each node's `kubernetes.io/hostname` and `topology.kubernetes.io/zone` labels to its name. We refer to the four nodes as N1 through N4. The setup example uses `n1` through `n4` as placeholders for the actual names.
+2. Install the [AppGroup CRD](manifests/appgroup/crd.yaml) and the [NetworkTopology CRD](manifests/networktopology/crd.yaml). Run the AppGroup controller, the [NetworkTopology controller with latency support](https://github.com/certainly-cyber/networktopology-controller/tree/node-average-latency) and the scheduler from this branch outside the virtual nodes. Point them at the KWOK API server.
+3. Create a ConfigMap and a NetworkTopology in the same namespace. Set `spec.configmapName` to the ConfigMap name. For each of the 12 directed links, enter the latency in both resources as shown below. Omit the diagonal and leave optional topology statistics unset. We used `netperf-sched-matrix` and `nt-sched-matrix` in `diktyo-nt-test`, with Pods and AppGroups in `diktyo-sched-test`.
+4. Configure four profiles with distinct `schedulerName` values, one for each combination of M1 and M2. Set `namespaces` to cover the AppGroup and NetworkTopology, `networkTopologyName` to your resource name and `weightsName` to `UserDefined`. Enable `NetworkOverhead` at `preFilter` and `filter`. At `score` only, disable the default plugins and enable just `NetworkOverhead` with weight 1. Omit `intraDeploymentMaxNetworkCost` unless a test specifies it.
+
+**Enter each link twice.** For N1 → N3, set the ConfigMap key `netperf.p90.latency.milliseconds.origin.n1.destination.n3` to the string `"6"`. In `spec.weights`, add a `UserDefined` entry with a `topologyList` item for `topologyKey: topology.kubernetes.io/zone`. Under `originList`, give origin `n1` a `costList` item with `destination: n3` and `networkCost: 6`. Group destinations by origin and sort both lists by name.
 
 | Source | Outgoing samples (ms) | Controller mean (µs) | Cost to N3 | Cost to N4 |
 | --- | --- | ---: | ---: | ---: |
-| N1 | 5, 5.5, 6 | 5500 | 6 | 20 |
-| N2 | 3, 3.5, 4 | 3500 | 2 | 21 |
-| N3 | 3, 4, 5 | 4000 | 0 | — |
-| N4 | 7, 8, 9 | 8000 | — | 0 |
+| N1 | 10, 6, 20 | 12000 | 6 | 20 |
+| N2 | 1, 2, 21 | 8000 | 2 | 21 |
+| N3 | 6, 2, 19 | 9000 | 0 | 19 |
+| N4 | 20, 21, 19 | 20000 | 19 | 0 |
 
-The last two columns show only costs used by the tests. A same-node placement costs zero. For example, N2's mean is `(3 + 3.5 + 4) / 3 = 3.5 ms`, which the controller stores as `3500` µs.
+Each row lists destinations in N1 to N4 order, skipping the source. For N1, the three links cost 10, 6 and 20, so the mean is `(10 + 6 + 20) / 3 = 12 ms`. Before scheduling, check `status.nodeAverageLatency` for the four means above and `measuredPeers: 3` on each node.
 
-To check a run, inspect the controller output, the node assigned to A2 and the scheduling events. Set the variables to the resource names and namespaces used in your cluster.
+**Prepare each case.** Create a fresh AppGroup with `numMembers: 2` and `topologySortingAlgorithm: AlternateKahn`. Define two Deployment workloads with selectors `a` and `b`. Give A a dependency on B with `maxNetworkCost: 80`. Label every Pod with `appgroup.diktyo.x-k8s.io` set to the group name and `appgroup.diktyo.x-k8s.io.workload` set to its selector. Leave B unassigned unless the case calls for B1.
 
-```sh
-kubectl -n "$TOPOLOGY_NS" get networktopology "$TOPOLOGY" -o jsonpath='{.status.nodeAverageLatency}{"\n"}'
-kubectl -n "$APP_NS" get pod "$A2" -o wide
-kubectl -n "$APP_NS" describe pod "$A2"
-```
+Bind any peer first with `spec.nodeName`. Once the peer is Running, create A2 with `spec.schedulerName` set to the profile under test. Leave `spec.nodeName` unset on A2 and use required node affinity on `kubernetes.io/hostname` to restrict the candidates.
+
+**Check placement.** Before deleting each case, inspect A2's `spec.nodeName` with `kubectl get pod` and its scheduling events with `kubectl describe pod`. For score comparisons, start the scheduler with `--v=6` and match scores by node name. A tie at zero can skip the final normalization log. The scheduler can bind directly when only one node passes all filters.
 
 ### Test 1. Compare the four profiles
 
-Bind A1 to N3 and restrict A2 to N1, N2 and N3. N4 contributes to the means even though it cannot host A2. The scheduler reproduced all four Go test score vectors.
+We bound A1 to N3 and allowed A2 on N1, N2 and N3. N4 contributed to the means even though it could not host A2. Each profile ran with a fresh AppGroup. All four score vectors matched the Go tests. The table lists values in N1, N2, N3 order.
 
-| Profile | Expected outcome | Observed scores (N1, N2, N3) | Bound node |
+| Profile | Raw values | Normalized scores | A2 placement |
 | --- | --- | --- | --- |
-| Both off | Any of the three nodes | `[0, 0, 0]` | N2 in this run |
-| M1 only | Prefer A1's node | `[0, 67, 100]` | N3 |
-| M2 only | Prefer the lowest mean | `[0, 100, 75]` | N2 |
-| M1 and M2 | Use A1 as a dependency | `[0, 67, 100]` | N3 |
-
-The two runs below differ only in the M1 switch. With M2 alone, A2 lands on N2. Enabling M1 makes A1 a dependency, and A2 joins it on N3. Only A1 and A2 are shown.
+| Both off | `[0, 0, 0]` | `[0, 0, 0]` | N1 in this run (three-way tie) |
+| M1 only | `[6, 2, 0]` cost units | `[0, 67, 100]` | N3 |
+| M2 only | `[12000, 8000, 9000]` µs | `[0, 100, 75]` | N2 |
+| M1 and M2 | `[6, 2, 0]` cost units | `[0, 67, 100]` | N3 |
 
 ```text
             ┌──── N1 ────┐  ┌──── N2 ────┐  ┌──── N3 ────┐  ┌──── N4 ────┐
@@ -196,22 +217,13 @@ M1 and M2   │            │  │            │  │ [A1] [A2]  │  │  exc
             └────────────┘  └────────────┘  └────────────┘  └────────────┘
 ```
 
-Selected `PreFilter` log fields show why the placement changed.
+The `PreFilter` logs showed why the placement changed. With M2 alone, A1 did not match `[B]`, so `coldStart=true` and N2 won on mean latency. Enabling M1 expanded the list to `[B, A]`. A1 matched, `coldStart` changed to `false` and A2 joined A1 on N3 at zero cost.
 
-```text
-intraEnabled=false coldStartEnabled=true dependencies=1 assignedPods=1 coldStart=true scoreEqually=false
-intraEnabled=true coldStartEnabled=true dependencies=2 assignedPods=1 coldStart=false scoreEqually=false
-```
+Two more cases checked when M2 applied. With both options enabled and no assigned peer, A2 went to N2. With M2 alone and only B1 on N3, A2 went to N3 because B was an explicit dependency.
 
-Both runs saw one assigned Pod. When `dependencies` rose from 1 to 2, A1 became a match and `coldStart` changed to `false`.
+### Test 2. Check the default limit and an explicit self-dependency
 
-Two additional cases confirmed the boundary. With both options enabled and no assigned Pods, A2 went to N2. With M2 alone and only B1 assigned to N3, A2 went to N3 because B was already an explicit dependency.
-
-### Test 2. Check the default limit and explicit self-dependency
-
-Move A1 to N4 and enable both options. N1 reaches A1 at cost 20 and N2 at cost 21. The scheduler profile still omits the limit.
-
-In the first run, node affinity allows only N1 and N2. The arrows show the cost from each candidate to A1. With the default limit of 20, only N1 passes `Filter`.
+We enabled both options, bound A1 to N4 and omitted the profile limit. The cost to A1 was 20 from N1 and 21 from N2. The diagram shows the first case, with both nodes allowed by affinity.
 
 ```text
 ┌───── N1 ──────┐   ┌───── N2 ──────┐   ┌───── N3 ──────┐   ┌───── N4 ──────┐
@@ -223,28 +235,24 @@ In the first run, node affinity allows only N1 and N2. The arrows show the cost 
         └────────────────────────── cost 20 ────────────────────────┘
 ```
 
-| Allowed candidates | Self-dependency | Expected Filter result | Observed outcome |
-| --- | --- | --- | --- |
-| N1, N2 | M1 default of 20 | N1 passes at 20. N2 fails at 21. | A2 bound to N1. |
-| N2 only | M1 default of 20 | One violation and no satisfied dependency. | A2 stayed Pending with `FailedScheduling`. |
-| N2 only | Explicit A → A with `maxNetworkCost: 21` | N2 passes at 21. | A2 bound to N2. |
+| Candidates for A2 | Self-dependency | Observed outcome |
+| --- | --- | --- |
+| N1, N2 | M1 default of 20 | N1 passed at 20 and N2 failed at 21. A2 bound to N1. |
+| N2 only | M1 default of 20 | A2 remained Pending with `FailedScheduling`. |
+| N2 only | Explicit A → A with `maxNetworkCost: 21` in the AppGroup | N2 passed at 21 and A2 bound to N2. |
 
-The rejection event reported `Satisfied: 0 Violated: 1`. Declaring a self-dependency with a limit of 21 admitted the same node. With one feasible node, the scheduler could bind directly without comparing scores.
+The rejection event reported `Satisfied: 0 Violated: 1`. Declaring A → A with a limit of 21 admitted the same node at the same cost. M1 preserved the explicit limit.
 
-### Test 3. Check how the scheduler's M1 limit affects Filter
+### Test 3. Override the M1 limit in the scheduler profile
 
-Test 2 used the default limit of 20. Here we set `intraDeploymentMaxNetworkCost` in the scheduler profile to check whether a lower limit can exclude a node and whether an explicit `0` takes effect.
+We enabled M1 only, declared just A → B and bound A1 to N3. We used four additional scheduler profiles, each with a different `intraDeploymentMaxNetworkCost`. Within each pair, the candidate and its cost stayed the same.
 
-We enabled M1 and disabled M2. The AppGroup declared only A → B. No B Pod was assigned, so M1 made A1 on N3 the only matching dependency for A2. Node affinity restricted A2 to one candidate per run. Within each pair, the cost to A1 stayed fixed and only the configured limit changed.
-
-| Only candidate for A2 | Cost to A1 | Configured limit | Expected Filter result | Observed KWOK outcome |
-| --- | ---: | ---: | --- | --- |
-| N1 | 6 | 6 | Pass (6 ≤ 6) | A2 bound to N1. |
-| N1 | 6 | 5 | Reject (6 > 5) | A2 stayed Pending. |
-| N2 | 2 | 2 | Pass (2 ≤ 2) | A2 bound to N2. |
-| N2 | 2 | 0 | Reject (2 > 0) | A2 stayed Pending. |
-
-The last two runs isolate the effect of setting the limit to zero. Only N2 can host A2. The link to A1 costs 2 in both runs.
+| Only candidate for A2 | Cost to A1 | Configured limit | Observed outcome |
+| --- | ---: | ---: | --- |
+| N1 | 6 | 6 | A2 bound to N1 because 6 ≤ 6. |
+| N1 | 6 | 5 | A2 remained Pending because 6 > 5. |
+| N2 | 2 | 2 | A2 bound to N2 because 2 ≤ 2. |
+| N2 | 2 | 0 | A2 remained Pending because 2 > 0. |
 
 ```text
 Limit 2    ┌───── N2 ──────┐     cost 2     ┌───── N3 ──────┐
@@ -258,4 +266,4 @@ Limit 0    ┌───── N2 ──────┐     cost 2     ┌──�
            2 > 0   Filter rejects N2. [A2] stays Pending.
 ```
 
-Both `FailedScheduling` events reported `Satisfied: 0 Violated: 1`. The last row confirms that an explicit zero is preserved. If the scheduler had applied the default of 20, N2 would have passed at cost 2.
+Both `FailedScheduling` events reported `Satisfied: 0 Violated: 1`. The last pair shows that the scheduler honored an explicit zero. If it had used the default of 20, N2 would have passed at cost 2 in both cases.
