@@ -7,6 +7,8 @@ The `NetworkOverhead` plugin now supports two complementary enhancements. Each h
 
 **When both are enabled**, M2 checks the dependency list after M1 updates it. For example, if no dependency Pods are assigned yet, M2 can rank nodes for the first replica, A1. Once A1 is assigned, it counts as a dependency for A2, so the scheduler uses dependency costs to score nodes for A2.
 
+The [Online Boutique benchmark on a real Kubernetes cluster](#online-boutique-on-a-real-kubernetes-cluster) shows how these placement decisions affected HTTP response times. We modified two services so that serving a homepage request requires communication between replicas.
+
 ## What changed
 
 | Source | Change |
@@ -61,15 +63,15 @@ See the [argument definitions](apis/config/v1/types.go) and the complete [AppGro
                           Final dependencyList
                                     |
                                     v
-                Does any assigned Pod match a dependency?
+            Check for an assigned Pod matching a dependency
              +----------------------+------------------+
              |                                         |
-            Yes                                       No
+           Match                                    No match
              |                                         |
              |                                         v
-             |                                  Is M2 enabled?
+             |                                    M2 setting
              |                            +------------+-----------+
-             |                           Yes                      No
+             |                         Enabled                 Disabled
              v                            v                        v
  Original dependency costs      Mean outgoing latency        Equal scores
              |                            |                        |
@@ -267,3 +269,93 @@ Limit 0    ┌───── N2 ──────┐     cost 2     ┌──�
 ```
 
 Both `FailedScheduling` events reported `Satisfied: 0 Violated: 1`. The last pair shows that the scheduler honored an explicit zero. If it had used the default of 20, N2 would have passed at cost 2 in both cases.
+
+## Online Boutique on a real Kubernetes cluster
+
+The [online-shopping repository](https://github.com/certainly-cyber/online-shopping) contains the modified versions of `productcatalogservice` and `currencyservice` used in all four configurations.
+
+### Experimental environment
+
+The experiment used **seven Linux/amd64 nodes**, one per zone (`z1` through `z7`).
+
+| Component | Configuration |
+| --- | --- |
+| NetworkOverhead | Weight 5, M1 cost limit 20. Both switches were off for the original Diktyo baseline. |
+| NetworkTopology | All four profiles used the same modeled link costs and mean outgoing latencies. Each mean covered the other six nodes. |
+| Network delay | We used Linux `tc netem` to add 15 ms of egress delay to z6 and z7, the two nodes with the highest modeled mean outgoing latencies (15.942 and 11.726 ms, respectively). |
+
+Measured round-trip times from z1 ranged from 15.60 to 16.50 ms for z6 and from 15.15 to 15.60 ms for z7. The median round-trip time from z1 to z4 was about 0.20 ms.
+
+### How we measured application performance
+
+Locust 2.43.0 sent requests to the in-cluster frontend. The [Online Boutique workload](https://github.com/GoogleCloudPlatform/microservices-demo/blob/5b608cb1dfe317d05e4f1bb8c99b7618452fde87/src/loadgenerator/locustfile.py) covers the homepage, product browsing, currency changes, cart operations and checkout.
+
+We simulated **50 concurrent users** with a ramp-up rate of 10 users per second. Users waited 1–10 seconds between tasks. Each measurement covered about 90 seconds after a 20-second warm-up.
+
+### Replica placement
+
+Changing the M1 and M2 settings affected where the scheduler placed the ProductCatalog and Currency replicas. The diagrams show where each pair ran under the four configurations. The numbers identify the first and second replicas of each service. Arrows mark peer reads that cross nodes.
+
+#### 1. Original Diktyo
+
+```text
+z6 (higher mean)                    z7 (higher mean)
+ProductCatalog1    <------------>   ProductCatalog2
+Currency1          <------------>   Currency2
+```
+
+With both options off, NetworkOverhead gave every candidate the same score. Both first replicas ran on z6 and both second replicas on z7. Each service needed a cross-node read to return its full list.
+
+#### 2. Diktyo + M1
+
+```text
+z6 (higher mean)                    z7 (higher mean)
+ProductCatalog1                     Currency1
+ProductCatalog2                     Currency2
+```
+
+With M1 enabled, the second replica of each service depended on the first. Both product catalog replicas ran on z6, and both currency replicas ran on z7. Peer reads stayed on the same node within each service. With M2 disabled, mean outgoing latency did not influence the placement of the first replicas.
+
+#### 3. Diktyo + M2
+
+```text
+z1 (lower mean)                     z4 (lower mean)
+ProductCatalog1    <------------>   ProductCatalog2
+Currency1          <------------>   Currency2
+```
+
+With M1 off, the first replica did not count as a dependency for the second. M2 therefore ranked nodes by mean outgoing latency for all four Pods. Both z1 and z4 scored 100 after normalization. Each pair communicated across these two low-latency nodes.
+
+#### 4. Diktyo + M1 + M2
+
+```text
+z1 (lower mean)                     z4 (lower mean)
+ProductCatalog1                     Currency1
+ProductCatalog2                     Currency2
+```
+
+M2 favored z1 and z4 for the first replicas. M1 then made each first replica a dependency for its sibling. Both catalog replicas ran on z1 and both currency replicas on z4, keeping peer reads local within each service.
+
+### Locust results
+
+Each row reports one selected run with 50 concurrent users. Latencies are in milliseconds, and RPS measures HTTP requests per second. Locust recorded no HTTP failures across the 3,585 requests in these four runs.
+
+| Placement | Requests | Mean (ms) | P50 | P95 | P99 | RPS | Failure rate |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original Diktyo | 856 | 629.92 | 530 | 1200 | 1700 | 9.58 | 0% |
+| Diktyo + M1 | 900 | 395.30 | 340 | 710 | 990 | 10.08 | 0% |
+| Diktyo + M2 | 904 | 336.12 | 290 | 640 | 930 | 10.13 | 0% |
+| **Diktyo + M1 + M2** | **925** | **333.88** | **290** | **580** | **850** | **10.35** | **0%** |
+
+**Mean HTTP response time (ms)**
+
+```text
+Original Diktyo  ██████████████████████████████  629.92
+M1               ███████████████████             395.30
+M2               ████████████████                336.12
+M1 + M2          ████████████████                333.88
+```
+
+Compared with the original Diktyo layout, mean response time fell by **37.25% with M1**, **46.64% with M2** and **47.00% with both**.
+
+With M2 alone, the median round-trip time between z1 and z4 was just 0.20 ms. Keeping each replica pair on the same node with M1 saved little additional network time. This also helps explain why the performance gain of M1 + M2 over M2 alone was less noticeable.
