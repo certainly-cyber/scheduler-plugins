@@ -282,9 +282,7 @@ The experiment used **seven Linux/amd64 nodes**, one per zone (`z1` through `z7`
 | --- | --- |
 | NetworkOverhead | Weight 5, M1 cost limit 20. Both switches were off for the original Diktyo baseline. |
 | NetworkTopology | All four profiles used the same modeled link costs and mean outgoing latencies. Each mean covered the other six nodes. |
-| Network delay | We used Linux `tc netem` to add 15 ms of egress delay to z6 and z7, the two nodes with the highest modeled mean outgoing latencies (15.942 and 11.726 ms, respectively). |
-
-Measured round-trip times from z1 ranged from 15.60 to 16.50 ms for z6 and from 15.15 to 15.60 ms for z7. The median round-trip time from z1 to z4 was about 0.20 ms.
+| Network delay | We used Linux `tc netem` to add 15 ms of egress delay to z6 and z7, the two nodes with the highest modeled mean outgoing latencies (15.942 and 11.726 ms, respectively). From z1, we measured round-trip times of 15.60–16.50 ms to z6 and 15.15–15.60 ms to z7. For comparison, the median round-trip time from z1 to z4 was about 0.20 ms. |
 
 ### How we measured application performance
 
